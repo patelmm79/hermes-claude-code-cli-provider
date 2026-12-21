@@ -703,11 +703,19 @@ def _extract_json_object(text: str) -> dict | None:
     m = re.search(r"\{.*\}", text, flags=re.DOTALL)
     if not m:
         return None
-    try:
-        parsed = json.loads(m.group(0))
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
-        return None
+    candidate = m.group(0)
+    # The model sometimes closes one brace too many in a tool_calls envelope, and
+    # the reply then reaches the user as text with no tool run. Drop the stray
+    # brace the parser points at, a bounded number of times.
+    for _ in range(3):
+        try:
+            parsed = json.loads(candidate)
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError as exc:
+            if not (re.match(r'\{\s*"tool_calls"', candidate) and candidate[exc.pos:exc.pos + 1] == "}"):
+                return None
+            candidate = candidate[:exc.pos] + candidate[exc.pos + 1:]
+    return None
 
 
 def run_claude(prompt: str, model: str, engine: bool = False, overrides: dict | None = None) -> dict:
@@ -1222,6 +1230,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         model = str(body.get("model") or _env("CLAUDE_CODE_CLI_MODEL", "sonnet")).strip() or "sonnet"
+        if model not in ADVERTISED_MODELS:
+            # The gateway can still be holding a stale model string from before a
+            # provider switch. This shim only speaks to Claude Code, so anything
+            # that is not an advertised model id would fail inside the CLI; fall
+            # back to the configured default and log it instead of returning an
+            # error body with HTTP 200.
+            fallback = _env("CLAUDE_CODE_CLI_MODEL", "sonnet").strip() or "sonnet"
+            print(f"[claude-code-cli] model {model!r} is not a Claude model id; using fallback {fallback!r}", flush=True)
+            model = fallback
         stream = bool(body.get("stream"))
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
 

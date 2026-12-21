@@ -388,6 +388,13 @@ print(json.dumps({
         self.assertTrue(any(ev.get("choices") and ev["choices"][0].get("finish_reason") == "tool_calls" for ev in events))
         self.assertEqual(lines[-1].strip(), "data: [DONE]")
 
+    def test_extract_native_tool_calls_survives_a_stray_closing_brace(self):
+        tools = [{"type": "function", "function": {"name": "todo"}}]
+        good = json.dumps({"tool_calls": [{"name": "todo", "arguments": {"merge": True}}]})
+        for broken in (good.replace("}}]}", "}}}]}"), good + "}"):
+            calls = server.extract_native_tool_calls(broken, tools)
+            self.assertEqual([c["function"]["name"] for c in calls], ["todo"])
+
     def test_extract_native_tool_calls_filters_unknown_names_and_allows_multiple(self):
         tools = [
             {"type": "function", "function": {"name": "skill_view"}},
