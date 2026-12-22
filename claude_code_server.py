@@ -71,7 +71,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Model ids the shim advertises and forwards verbatim to `claude --model`.
-ADVERTISED_MODELS = ("opus", "sonnet", "haiku")
+ADVERTISED_MODELS = ("fable", "opus", "sonnet", "haiku")
 
 
 # --------------------------------------------------------------------------- #
@@ -1222,6 +1222,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         model = str(body.get("model") or _env("CLAUDE_CODE_CLI_MODEL", "sonnet")).strip() or "sonnet"
+        if model not in ADVERTISED_MODELS and not model.startswith("claude-"):
+            # The gateway can still be holding a stale model string from before a
+            # provider switch. This shim only speaks to Claude Code, so anything
+            # that is neither an alias nor a claude-* id would fail inside the CLI; fall
+            # back to the configured default and log it instead of returning an
+            # error body with HTTP 200.
+            fallback = _env("CLAUDE_CODE_CLI_MODEL", "sonnet").strip() or "sonnet"
+            print(f"[claude-code-cli] model {model!r} is not a Claude model id; using fallback {fallback!r}", flush=True)
+            model = fallback
         stream = bool(body.get("stream"))
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
 

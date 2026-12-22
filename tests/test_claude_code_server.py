@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import io
 import json
 import os
 import pathlib
@@ -250,6 +251,74 @@ print(json.dumps({"result": "hello from fake http", "usage": {"input_tokens": 1,
             httpd.shutdown()
             httpd.server_close()
             thread.join(timeout=5)
+
+
+class ModelSelectionTests(unittest.TestCase):
+    """Which ``--model`` value each requested model id reaches the CLI with."""
+
+    FAKE_CLAUDE = """#!/usr/bin/env python3
+import json, sys
+sys.stdin.read()
+model = sys.argv[sys.argv.index("--model") + 1]
+print(json.dumps({"result": model, "usage": {"input_tokens": 1, "output_tokens": 1}}))
+"""
+
+    @contextlib.contextmanager
+    def _shim(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = make_fake_claude(pathlib.Path(td), self.FAKE_CLAUDE)
+            with temporary_env(
+                CLAUDE_CODE_CLI_BIN=str(fake),
+                CLAUDE_CODE_CLI_TIMEOUT="5",
+                CLAUDE_CODE_CLI_MODEL="sonnet",
+            ):
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+                thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    yield f"http://127.0.0.1:{httpd.server_address[1]}"
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                    thread.join(timeout=5)
+
+    def _model_used(self, base: str, requested: str) -> str:
+        req = request.Request(
+            base + "/v1/chat/completions",
+            data=json.dumps({
+                "model": requested,
+                "messages": [{"role": "user", "content": "say hi"}],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]["content"]
+
+    def test_models_endpoint_lists_every_claude_model(self):
+        with self._shim() as base:
+            with request.urlopen(base + "/v1/models", timeout=5) as resp:
+                listed = [m["id"] for m in json.loads(resp.read().decode("utf-8"))["data"]]
+
+        self.assertEqual(listed, ["fable", "opus", "sonnet", "haiku"])
+
+    def test_aliases_and_full_claude_ids_reach_the_cli_unchanged(self):
+        with self._shim() as base:
+            for requested in (
+                "fable", "opus", "sonnet", "haiku",
+                "claude-fable-5-2", "claude-opus-5-6", "claude-haiku-4-5-20251001",
+            ):
+                with self.subTest(requested=requested):
+                    self.assertEqual(self._model_used(base, requested), requested)
+
+    def test_non_claude_id_falls_back_to_default_and_logs_it(self):
+        out = io.StringIO()
+        with self._shim() as base, contextlib.redirect_stdout(out):
+            used = self._model_used(base, "deepseek-v4.1-flash")
+
+        self.assertEqual(used, "sonnet")
+        self.assertIn("deepseek-v4.1-flash", out.getvalue())
+        self.assertIn("using fallback 'sonnet'", out.getvalue())
 
 
 class NativeToolCallTests(unittest.TestCase):

@@ -54,7 +54,7 @@ claude_code_cli = ProviderProfile(
     supports_vision=True,
     # Model ids the shim accepts and forwards verbatim to `claude --model`.
     # Shown in pickers when the live /models probe is unavailable.
-    fallback_models=("opus", "sonnet", "haiku"),
+    fallback_models=("fable", "opus", "sonnet", "haiku"),
     default_aux_model="haiku",
 )
 
