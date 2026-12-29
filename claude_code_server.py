@@ -703,11 +703,19 @@ def _extract_json_object(text: str) -> dict | None:
     m = re.search(r"\{.*\}", text, flags=re.DOTALL)
     if not m:
         return None
-    try:
-        parsed = json.loads(m.group(0))
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
-        return None
+    candidate = m.group(0)
+    # The model sometimes closes one brace too many in a tool_calls envelope, and
+    # the reply then reaches the user as text with no tool run. Drop the stray
+    # brace the parser points at, a bounded number of times.
+    for _ in range(3):
+        try:
+            parsed = json.loads(candidate)
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError as exc:
+            if not (re.match(r'\{\s*"tool_calls"', candidate) and candidate[exc.pos:exc.pos + 1] == "}"):
+                return None
+            candidate = candidate[:exc.pos] + candidate[exc.pos + 1:]
+    return None
 
 
 _ERROR_PREFIX = "[claude-code-cli error]"

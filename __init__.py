@@ -27,6 +27,9 @@ overrides, including Hermes-native ``tool_calls`` emulation and explicit
 Claude Code engine mode.
 """
 
+import importlib.util
+import pathlib
+
 from providers import register_provider
 from providers.base import ProviderProfile
 
@@ -34,7 +37,41 @@ from providers.base import ProviderProfile
 # Override at runtime with the CLAUDE_CODE_CLI_BASE_URL env var.
 _DEFAULT_SHIM_BASE_URL = "http://127.0.0.1:8765/v1"
 
-claude_code_cli = ProviderProfile(
+# The shim ignores the API key. This stands in when none is configured, so a
+# launch path without the gateway's environment still resolves. Not a secret.
+_NO_KEY = "local-shim-no-key"
+
+
+def _load_autostart():
+    # Loaded by explicit path: user plugins are imported under a synthetic module
+    # name, so a plain ``import autostart`` would not resolve the sibling.
+    src = pathlib.Path(__file__).resolve().parent / "autostart.py"
+    spec = importlib.util.spec_from_file_location("_claude_code_cli_autostart", src)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {src}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_autostart = _load_autostart()
+
+
+class _LocalShimProfile(ProviderProfile):
+    def resolve_api_key_secret(self):
+        key = _autostart._setting("CLAUDE_CODE_CLI_API_KEY").strip()
+        if key:
+            return key, "CLAUDE_CODE_CLI_API_KEY"
+        return _NO_KEY, "local-shim-default"
+
+    def runtime_base_url(self, *, api_key, default, env_url):
+        if env_url:
+            return env_url.rstrip("/")
+        host, port = _autostart._host_port()
+        return f"http://{host}:{port}/v1"
+
+
+claude_code_cli = _LocalShimProfile(
     name="claude-code-cli",
     # Aliases deliberately avoid "claude-code" - that one belongs to the native
     # `anthropic` profile. These point only at this local-CLI provider.
@@ -58,30 +95,18 @@ claude_code_cli = ProviderProfile(
     default_aux_model="haiku",
 )
 
+# A key is always available, so keep this provider from being picked unless the
+# user selects it. Set after construction: older Hermes has no such field and
+# ignores the attribute.
+claude_code_cli.ambient_credentials = True
+
 register_provider(claude_code_cli)
 
 
 # Best-effort: bring the local shim up if this Hermes actually uses the provider
-# and it isn't already listening (GitHub issue #1). Loaded by explicit path
-# because user plugins are imported under a synthetic module name, so a plain
-# ``import autostart`` would not resolve the sibling. Never blocks when the shim
+# and it isn't already listening (GitHub issue #1). Never blocks when the shim
 # is already up; disable with CLAUDE_CODE_CLI_AUTOSTART=0.
-def _autostart_shim() -> None:
-    import importlib.util
-    import pathlib
-
-    src = pathlib.Path(__file__).resolve().parent / "autostart.py"
-    if not src.is_file():
-        return
-    spec = importlib.util.spec_from_file_location("_claude_code_cli_autostart", src)
-    if spec is None or spec.loader is None:
-        return
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.ensure_server_running()
-
-
 try:
-    _autostart_shim()
+    _autostart.ensure_server_running()
 except Exception:
     pass
