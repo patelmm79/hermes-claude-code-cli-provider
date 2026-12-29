@@ -43,7 +43,7 @@ class ProviderPluginRegistrationTests(unittest.TestCase):
                 self.assertEqual(profile.auth_type, "api_key")
                 self.assertTrue(profile.supports_vision)
                 self.assertEqual(profile.env_vars, ("CLAUDE_CODE_CLI_API_KEY", "CLAUDE_CODE_CLI_BASE_URL"))
-                self.assertEqual(profile.fallback_models, ("opus", "sonnet", "haiku"))
+                self.assertEqual(profile.fallback_models, ("fable", "opus", "sonnet", "haiku"))
                 self.assertEqual(profile.default_aux_model, "haiku")
                 self.assertIn("claude-code-local", profile.aliases)
                 self.assertIs(providers.get_provider_profile("claude-code-local"), profile)

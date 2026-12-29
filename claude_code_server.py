@@ -71,7 +71,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Model ids the shim advertises and forwards verbatim to `claude --model`.
-ADVERTISED_MODELS = ("opus", "sonnet", "haiku")
+ADVERTISED_MODELS = ("fable", "opus", "sonnet", "haiku")
 
 
 # --------------------------------------------------------------------------- #
@@ -718,6 +718,54 @@ def _extract_json_object(text: str) -> dict | None:
     return None
 
 
+_ERROR_PREFIX = "[claude-code-cli error]"
+# Phrases used by `claude` when the account is out of quota. Deliberately
+# phrase-shaped (not a bare "rate limit") so a normal assistant answer that
+# merely *discusses* rate limits is never misclassified as a CLI failure.
+_LIMIT_ERROR_PHRASE = (
+    r"(?:"
+    r"you(?:'ve| have)?\s+(?:hit|reached)\s+(?:your|the)\s+"
+    r"(?:(?:weekly|session|daily|usage|5-hour|5 hour|rate|message|token)\s+)?limit\b"
+    r"|claude ai usage limit reached\b"
+    r"|(?:weekly|session|daily|usage|rate|5-hour)\s+limit\s+(?:reached|exceeded|hit)\b"
+    r"|(?:usage|quota|credit)\s+(?:exceeded|exhausted|depleted)\b"
+    r"|insufficient (?:quota|credit|credits)\b"
+    r"|out of extra usage\b"
+    r"|credit balance is too low\b"
+    r")"
+)
+_LIMIT_ERROR_RE = re.compile(
+    r"^(?:error:\s*|api error:\s*)?" + _LIMIT_ERROR_PHRASE,
+    re.IGNORECASE,
+)
+_LIMIT_ERROR_STATUS_RE = re.compile(_LIMIT_ERROR_PHRASE, re.IGNORECASE)
+
+
+def _detect_error_text(text: str) -> str:
+    """Return an error message if *text* is really a CLI failure.
+
+    Older `claude` builds (and the weekly/usage limit message) exit 0 with a
+    plain ``result`` string instead of setting ``is_error``. Treating that as
+    a normal completion makes Hermes record a successful zero-token turn and
+    never trigger ``fallback_providers``. Catch the known error shapes here.
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return ""
+    if stripped.startswith(_ERROR_PREFIX):
+        return stripped[len(_ERROR_PREFIX):].strip() or "claude reported an error"
+    if _LIMIT_ERROR_RE.match(stripped[:400]):
+        return stripped
+    return ""
+
+
+def _http_error_status(message: str) -> tuple[int, str]:
+    """Map a CLI error message to an OpenAI-style HTTP status and error type."""
+    if _LIMIT_ERROR_STATUS_RE.search(message or ""):
+        return 429, "rate_limit_error"
+    return 502, "api_error"
+
+
 def run_claude(prompt: str, model: str, engine: bool = False, overrides: dict | None = None) -> dict:
     """Invoke `claude -p` and return {text, usage, error}.
 
@@ -769,6 +817,9 @@ def run_claude(prompt: str, model: str, engine: bool = False, overrides: dict | 
         if not isinstance(result, str):
             result = parsed.get("content")
         if isinstance(result, str) and result.strip():
+            detected = _detect_error_text(result)
+            if detected:
+                return {"text": f"{_ERROR_PREFIX} {detected}", "usage": _map_usage(parsed.get("usage")), "error": detected}
             return {"text": result.strip(), "usage": _map_usage(parsed.get("usage")), "error": ""}
 
     # Non-zero exit with no parseable result → surface stderr/stdout tail.
@@ -780,6 +831,9 @@ def run_claude(prompt: str, model: str, engine: bool = False, overrides: dict | 
     # Exit 0 but unparseable → degrade to raw stdout as the completion text.
     fallback = stdout.strip()
     if fallback:
+        detected = _detect_error_text(fallback)
+        if detected:
+            return {"text": f"{_ERROR_PREFIX} {detected}", "usage": _zero_usage(), "error": detected}
         return {"text": fallback, "usage": _zero_usage(), "error": ""}
     msg = "claude returned no output"
     return {"text": f"[claude-code-cli error] {msg}", "usage": _zero_usage(), "error": msg}
@@ -901,6 +955,9 @@ def _extract_result_event(event: dict):
         return ("", _map_usage(event.get("usage")), msg)
     text = event.get("result")
     text = text if isinstance(text, str) else str(event.get("content") or "")
+    detected = _detect_error_text(text)
+    if detected:
+        return ("", _map_usage(event.get("usage")), detected)
     return (text, _map_usage(event.get("usage")), "")
 
 
@@ -1046,11 +1103,14 @@ def stream_claude(prompt: str, model: str, engine: bool = False,
         return
 
     if result_error:
-        if not emitted_any:
-            err_line = f"[claude-code-cli error] {result_error}"
-            emitted_text = err_line
-            yield ("delta", err_line)
-        yield ("final", {"text": emitted_text, "usage": result_usage, "error": result_error})
+        # Do not stream the error as an assistant delta: buffered callers and
+        # the live SSE handler use ``error`` to send a non-2xx status so the
+        # client can fail over instead of recording a successful turn.
+        yield ("final", {
+            "text": emitted_text or f"[claude-code-cli error] {result_error}",
+            "usage": result_usage,
+            "error": result_error,
+        })
         return
 
     final_text = result_text or emitted_text or assistant_text
@@ -1065,7 +1125,6 @@ def stream_claude(prompt: str, model: str, engine: bool = False,
         else:
             msg = "claude returned no output"
         err_line = f"[claude-code-cli error] {msg}"
-        yield ("delta", err_line)
         yield ("final", {"text": err_line, "usage": _zero_usage(), "error": msg})
         return
 
@@ -1230,10 +1289,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         model = str(body.get("model") or _env("CLAUDE_CODE_CLI_MODEL", "sonnet")).strip() or "sonnet"
-        if model not in ADVERTISED_MODELS:
+        if model not in ADVERTISED_MODELS and not model.startswith("claude-"):
             # The gateway can still be holding a stale model string from before a
             # provider switch. This shim only speaks to Claude Code, so anything
-            # that is not an advertised model id would fail inside the CLI; fall
+            # that is neither an alias nor a claude-* id would fail inside the CLI; fall
             # back to the configured default and log it instead of returning an
             # error body with HTTP 200.
             fallback = _env("CLAUDE_CODE_CLI_MODEL", "sonnet").strip() or "sonnet"
@@ -1281,22 +1340,27 @@ class Handler(BaseHTTPRequestHandler):
                 # stream:true clients, emit standard OpenAI tool-call SSE chunks
                 # after parsing instead of token text deltas.
                 outcome = run_claude(prompt, model, engine=False, overrides=overrides)
-                tool_calls = [] if outcome["error"] else extract_native_tool_calls(outcome["text"], tools)
-                if tool_calls:
-                    if stream:
-                        self._stream_tool_call_response(model, tool_calls, outcome["usage"], include_usage)
-                    else:
-                        self._send_json(200, build_tool_call_completion(model, tool_calls, outcome["usage"]))
+                if outcome["error"]:
+                    self._send_outcome_error(outcome)
                 else:
-                    if stream:
-                        self._stream_response(model, outcome, include_usage)
+                    tool_calls = extract_native_tool_calls(outcome["text"], tools)
+                    if tool_calls:
+                        if stream:
+                            self._stream_tool_call_response(model, tool_calls, outcome["usage"], include_usage)
+                        else:
+                            self._send_json(200, build_tool_call_completion(model, tool_calls, outcome["usage"]))
                     else:
-                        self._send_json(200, build_completion(model, outcome["text"], outcome["usage"]))
+                        if stream:
+                            self._stream_response(model, outcome, include_usage)
+                        else:
+                            self._send_json(200, build_completion(model, outcome["text"], outcome["usage"]))
             elif stream and _real_streaming_enabled():
                 outcome = self._stream_live_response(model, prompt, engine, overrides, include_usage)
             else:
                 outcome = run_claude(prompt, model, engine, overrides)
-                if stream:
+                if outcome["error"]:
+                    self._send_outcome_error(outcome)
+                elif stream:
                     self._stream_response(model, outcome, include_usage)
                 else:
                     self._send_json(200, build_completion(model, outcome["text"], outcome["usage"]))
@@ -1310,6 +1374,10 @@ class Handler(BaseHTTPRequestHandler):
             )
         finally:
             images.cleanup()
+
+    def _send_outcome_error(self, outcome: dict) -> None:
+        status, etype = _http_error_status(outcome.get("error", ""))
+        self._send_error(status, outcome.get("error", "claude failed"), etype)
 
     def _write_sse(self, payload: dict | str) -> None:
         if isinstance(payload, str):
@@ -1365,20 +1433,40 @@ class Handler(BaseHTTPRequestHandler):
                 payload["usage"] = usage_obj
             return payload
 
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
-        self.end_headers()
         outcome = {"text": "", "usage": _zero_usage(), "error": "stream ended before final event"}
-        try:
+        started = False
+
+        def start() -> None:
+            nonlocal started
+            if started:
+                return
+            started = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
             self._write_sse(chunk({"role": "assistant"}))
+
+        try:
             for kind, payload in stream_claude(prompt, model, engine, overrides):
                 if kind == "delta":
-                    self._write_sse(chunk({"content": payload}))
+                    if payload:
+                        start()
+                        self._write_sse(chunk({"content": payload}))
                 elif kind == "final" and isinstance(payload, dict):
                     outcome = payload
                     break
+            if not started:
+                if outcome.get("error"):
+                    # Error happened before any token reached the client: emit a
+                    # real HTTP status so Hermes raises and fails over.
+                    self._send_outcome_error(outcome)
+                    return outcome
+                start()
+                text = outcome.get("text") or ""
+                if text:
+                    self._write_sse(chunk({"content": text}))
             self._write_sse(chunk({}, finish="stop"))
             if include_usage:
                 self._write_sse({

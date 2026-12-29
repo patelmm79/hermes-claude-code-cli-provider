@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import io
 import json
 import os
 import pathlib
@@ -250,6 +251,74 @@ print(json.dumps({"result": "hello from fake http", "usage": {"input_tokens": 1,
             httpd.shutdown()
             httpd.server_close()
             thread.join(timeout=5)
+
+
+class ModelSelectionTests(unittest.TestCase):
+    """Which ``--model`` value each requested model id reaches the CLI with."""
+
+    FAKE_CLAUDE = """#!/usr/bin/env python3
+import json, sys
+sys.stdin.read()
+model = sys.argv[sys.argv.index("--model") + 1]
+print(json.dumps({"result": model, "usage": {"input_tokens": 1, "output_tokens": 1}}))
+"""
+
+    @contextlib.contextmanager
+    def _shim(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = make_fake_claude(pathlib.Path(td), self.FAKE_CLAUDE)
+            with temporary_env(
+                CLAUDE_CODE_CLI_BIN=str(fake),
+                CLAUDE_CODE_CLI_TIMEOUT="5",
+                CLAUDE_CODE_CLI_MODEL="sonnet",
+            ):
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+                thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    yield f"http://127.0.0.1:{httpd.server_address[1]}"
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                    thread.join(timeout=5)
+
+    def _model_used(self, base: str, requested: str) -> str:
+        req = request.Request(
+            base + "/v1/chat/completions",
+            data=json.dumps({
+                "model": requested,
+                "messages": [{"role": "user", "content": "say hi"}],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]["content"]
+
+    def test_models_endpoint_lists_every_claude_model(self):
+        with self._shim() as base:
+            with request.urlopen(base + "/v1/models", timeout=5) as resp:
+                listed = [m["id"] for m in json.loads(resp.read().decode("utf-8"))["data"]]
+
+        self.assertEqual(listed, ["fable", "opus", "sonnet", "haiku"])
+
+    def test_aliases_and_full_claude_ids_reach_the_cli_unchanged(self):
+        with self._shim() as base:
+            for requested in (
+                "fable", "opus", "sonnet", "haiku",
+                "claude-fable-5-2", "claude-opus-5-6", "claude-haiku-4-5-20251001",
+            ):
+                with self.subTest(requested=requested):
+                    self.assertEqual(self._model_used(base, requested), requested)
+
+    def test_non_claude_id_falls_back_to_default_and_logs_it(self):
+        out = io.StringIO()
+        with self._shim() as base, contextlib.redirect_stdout(out):
+            used = self._model_used(base, "deepseek-v4.1-flash")
+
+        self.assertEqual(used, "sonnet")
+        self.assertIn("deepseek-v4.1-flash", out.getvalue())
+        self.assertIn("using fallback 'sonnet'", out.getvalue())
 
 
 class NativeToolCallTests(unittest.TestCase):
@@ -891,6 +960,142 @@ class ManagedServiceTests(unittest.TestCase):
         self.assertIn("__PLUGIN_DIR__/start.sh", plist)
         self.assertIn("__HOST__", plist)
         self.assertIn("__PORT__", plist)
+
+
+class ErrorStatusTests(unittest.TestCase):
+    """CLI failures must surface as HTTP errors so Hermes can fail over."""
+
+    @contextlib.contextmanager
+    def _shim(self, body: str, **env: str):
+        with tempfile.TemporaryDirectory() as td:
+            fake = make_fake_claude(pathlib.Path(td), body)
+            values = {
+                "CLAUDE_CODE_CLI_BIN": str(fake),
+                "CLAUDE_CODE_CLI_TIMEOUT": "5",
+                "CLAUDE_CODE_CLI_STREAM": "auto",
+            }
+            values.update(env)
+            with temporary_env(**values):
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+                thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    yield f"http://127.0.0.1:{httpd.server_address[1]}"
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                    thread.join(timeout=5)
+
+    def _post_error(self, base: str, *, stream: bool = False) -> tuple[int, dict]:
+        req = request.Request(
+            base + "/v1/chat/completions",
+            data=json.dumps({
+                "model": "haiku",
+                "stream": stream,
+                "messages": [{"role": "user", "content": "say hi"}],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            request.urlopen(req, timeout=5)
+        except error.HTTPError as exc:
+            try:
+                body = json.loads(exc.read().decode("utf-8"))
+            finally:
+                exc.close()
+            return exc.code, body
+        self.fail("expected an HTTP error response")
+
+    def test_detect_error_text_and_status_mapping(self):
+        limit = "[claude-code-cli error] You've hit your weekly limit · resets Jan 4, 2027, 5am (UTC)"
+        self.assertIn("weekly limit", server._detect_error_text(limit))
+        self.assertEqual(server._http_error_status("You've hit your weekly limit"), (429, "rate_limit_error"))
+        self.assertEqual(server._http_error_status("claude exited 3: stderr tail"), (502, "api_error"))
+        self.assertEqual(server._detect_error_text("hello world"), "")
+        self.assertEqual(
+            server._detect_error_text("Rate limits protect APIs from abuse."), ""
+        )
+        self.assertEqual(
+            server._detect_error_text("You can configure the rate limit in the config file."), ""
+        )
+
+    def test_non_stream_limit_message_returns_429_rate_limit_error(self):
+        fake = """#!/usr/bin/env python3
+import json, sys
+sys.stdin.read()
+print(json.dumps({
+    "result": "[claude-code-cli error] You've hit your weekly limit · resets Jan 4, 2027, 5am (UTC)",
+    "usage": {"input_tokens": 0, "output_tokens": 0},
+}))
+"""
+        with self._shim(fake) as base:
+            code, body = self._post_error(base)
+        self.assertEqual(code, 429)
+        self.assertEqual(body["error"]["type"], "rate_limit_error")
+        self.assertIn("weekly limit", body["error"]["message"])
+
+    def test_stream_plain_text_limit_result_returns_429(self):
+        fake = """#!/usr/bin/env python3
+import json, sys
+sys.stdin.read()
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "result": "You've hit your weekly limit · resets Jan 4, 2027, 5am (UTC)",
+    "usage": {"input_tokens": 0, "output_tokens": 0},
+}), flush=True)
+"""
+        with self._shim(fake) as base:
+            code, body = self._post_error(base, stream=True)
+        self.assertEqual(code, 429)
+        self.assertEqual(body["error"]["type"], "rate_limit_error")
+
+    def test_generic_cli_failures_return_502_api_error(self):
+        exiting = """#!/usr/bin/env python3
+import sys
+print("boom", file=sys.stderr)
+sys.exit(3)
+"""
+        with self._shim(exiting) as base:
+            code, body = self._post_error(base)
+        self.assertEqual(code, 502)
+        self.assertEqual(body["error"]["type"], "api_error")
+
+        flagged = """#!/usr/bin/env python3
+import json, sys
+sys.stdin.read()
+print(json.dumps({"is_error": True, "result": "boom"}))
+"""
+        with self._shim(flagged) as base:
+            code, body = self._post_error(base)
+        self.assertEqual(code, 502)
+        self.assertEqual(body["error"]["type"], "api_error")
+
+    def test_normal_text_mentioning_rate_limits_returns_200(self):
+        fake = """#!/usr/bin/env python3
+import json, sys
+sys.stdin.read()
+print(json.dumps({
+    "result": "Rate limits protect APIs from abuse. You can configure the rate limit per key.",
+    "usage": {"input_tokens": 2, "output_tokens": 4},
+}))
+"""
+        with self._shim(fake) as base:
+            req = request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps({
+                    "model": "haiku",
+                    "messages": [{"role": "user", "content": "explain rate limits"}],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                completion = json.loads(resp.read().decode("utf-8"))
+        self.assertIn("Rate limits protect APIs", completion["choices"][0]["message"]["content"])
 
 
 if __name__ == "__main__":
